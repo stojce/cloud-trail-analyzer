@@ -1,0 +1,8 @@
+github.com/aws/aws-sdk-go-v2/config v1.18.0 h1:LKzuBJRpIh86jGgB+QwJWl/wtnXeYNqD97wE6mMkZC0=
+github.com/aws/aws-sdk-go-v2/config v1.18.0/go.mod h1:4s8YbwVcSJKbRvUH8yP8R2Zp1LzCXO0rN4dFs6Tqo3M=
+github.com/aws/aws-sdk-go-v2/service/cloudtrail v1.4.0 h1:jLdC9aQFt5uQXGf8zA5RvDxqX29+9f2B8iQ9h2XH9ZU=
+github.com/aws/aws-sdk-go-v2/service/cloudtrail v1.4.0/go.mod h1:7Q3Z3JWZ2V2Y3Jw4qQ7a1Y7X9X3Y3Y3Y3Y3Y3Y3Y3Y3=
+github.com/spf13/cobra v1.7.0 h1:QbVj/kLvkqUKFvOYeqU8pPuT1c5NbjcxWXTqTQ3Snfw=
+github.com/spf13/cobra v1.7.0/go.mod h1:vFeaqxCSH/dT7ZUjc4VMWh5QuLfBqcJLY2GpVhKhcr0=
+github.com/spf13/viper v1.15.0 h1:KXdLK1e45tkBeATa/xojtufxZlLLQ9QNqHxwLcj1RQo=
+github.com/spf13/viper v1.15.0/go.mod h1:kZql9daJT0ElYB84+OCG6vxLVGvJJvzVLZF8oSszpJc=
