@@ -2,147 +2,124 @@ package parser
 
 import (
 	"encoding/json"
-	"errors"
+	"fmt"
+	"io"
+	"os"
 	"time"
+
+	"github.com/aws/aws-sdk-go/service/cloudtrail"
+	"cloud-trail-analyzer/pkg/models"
 )
 
-// CloudTrailEvent represents a single CloudTrail event
-type CloudTrailEvent struct {
-	EventTime     time.Time         `json:"eventTime"`
-	EventName     string           `json:"eventName"`
-	EventSource   string           `json:"eventSource"`
-	Username      string           `json:"username,omitempty"`
-	SourceIP      string           `json:"sourceIPAddress"`
-	UserAgent     string           `json:"userAgent"`
-	Resources     []Resource       `json:"resources,omitempty"`
-	EventType     string           `json:"eventType"`
-	EventVersion  string           `json:"eventVersion"`
-	AwsRegion     string           `json:"awsRegion"`
-	ServiceName   string           `json:"serviceEventDetails,omitempty"`
+// Parser handles parsing of CloudTrail log files
+type Parser struct {
+	logFile string
 }
 
-// Resource represents a resource involved in the event
-type Resource struct {
-	ResourceType string `json:"resourceType,omitempty"`
-	ResourceName string `json:"resourceName,omitempty"`
+// NewParser creates a new instance of Parser
+func NewParser(logFile string) *Parser {
+	return &Parser{logFile: logFile}
 }
 
-// EventFilter contains criteria for filtering events
-type EventFilter struct {
-	EventName   []string
-	EventSource []string
-	Username    []string
-	StartTime   *time.Time
-	EndTime     *time.Time
-	AwsRegion   []string
-}
-
-// ParseEvents parses CloudTrail log data from JSON bytes
-func ParseEvents(data []byte) ([]CloudTrailEvent, error) {
-	var events []map[string]interface{}
-	err := json.Unmarshal(data, &events)
+// Parse reads and parses CloudTrail logs from the specified file
+func (p *Parser) Parse() ([]models.Event, error) {
+	file, err := os.Open(p.logFile)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to open log file %s: %w", p.logFile, err)
+	}
+	defer file.Close()
+
+	decoder := json.NewDecoder(file)
+	var events []models.Event
+
+	// Read opening bracket of array
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read opening token: %w", err)
+	}
+	if delim, ok := token.(json.Delim); !ok || delim != '[' {
+		return nil, fmt.Errorf("expected opening bracket, got: %v", token)
 	}
 
-	result := make([]CloudTrailEvent, 0, len(events))
-	for _, e := range events {
-		// Convert map to JSON and then back to struct
-		bytes, err := json.Marshal(e)
-		if err != nil {
-			continue
+	for decoder.More() {
+		var rawEvent json.RawMessage
+		err := decoder.Decode(&rawEvent)
+		if err == io.EOF {
+			break
 		}
-		
-		var event CloudTrailEvent
-		err = json.Unmarshal(bytes, &event)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("failed to decode event: %w", err)
 		}
-		
-		result = append(result, event)
+
+		event, err := p.parseEvent(rawEvent)
+		if err != nil {
+			continue // Skip invalid events but continue processing
+		}
+
+		events = append(events, *event)
 	}
 
-	return result, nil
+	return events, nil
 }
 
-// FilterEvents applies filters to a slice of events
-func FilterEvents(events []CloudTrailEvent, filter EventFilter) []CloudTrailEvent {
-	filtered := make([]CloudTrailEvent, 0, len(events))
-
-	for _, event := range events {
-		if matchesFilter(event, filter) {
-			filtered = append(filtered, event)
-		}
+// parseEvent converts raw JSON into Event model
+func (p *Parser) parseEvent(rawEvent json.RawMessage) (*models.Event, error) {
+	var parsed map[string]interface{}
+	err := json.Unmarshal(rawEvent, &parsed)
+	if err != nil {
+		return nil, fmt.Errorf("failed to unmarshal event: %w", err)
 	}
 
-	return filtered
+	event := &models.Event{
+		EventTime:      parseTime(parsed["eventTime"])
+		EventName:      getStringValue(parsed["eventName"]),
+		EventSource:    getStringValue(parsed["eventSource"]),
+		Username:       getStringValue(parsed["username"]),
+		SourceIP:       getStringValue(parsed["sourceIPAddress"]),
+		UserAgent:      getStringValue(parsed["userAgent"]),
+		Resources:      getResources(parsed["resources"]),
+		ErrorCode:      getStringValue(parsed["errorCode"]),
+		ErrorMessage:   getStringValue(parsed["errorMessage"]),
+		EventType:      getStringValue(parsed["eventType"]),
+		AWSRegion:      getStringValue(parsed["awsRegion"]),
+		ServiceName:    getStringValue(parsed["serviceEventDetails"]),
+	}
+
+	return event, nil
 }
 
-// matchesFilter checks if an event matches the given filter criteria
-func matchesFilter(event CloudTrailEvent, filter EventFilter) bool {
-	// Check EventName filter
-	if len(filter.EventName) > 0 {
-		match := false
-		for _, name := range filter.EventName {
-			if event.EventName == name {
-				match = true
-				break
+// getStringValue safely extracts string value from interface
+func getStringValue(v interface{}) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+// getResources extracts resource information
+func getResources(v interface{}) []string {
+	if resources, ok := v.([]interface{}); ok {
+		var result []string
+		for _, res := range resources {
+			if resourceMap, ok := res.(map[string]interface{}); ok {
+				if arn, exists := resourceMap["ARN"]; exists {
+					if arnStr, isString := arn.(string); isString {
+						result = append(result, arnStr)
+					}
+				}
 			}
 		}
-		if !match {
-			return false
-		}
+		return result
 	}
+	return []string{}
+}
 
-	// Check EventSource filter
-	if len(filter.EventSource) > 0 {
-		match := false
-		for _, source := range filter.EventSource {
-			if event.EventSource == source {
-				match = true
-				break
-			}
-		}
-		if !match {
-			return false
+// parseTime parses time from string in RFC3339 format
+func parseTime(v interface{}) time.Time {
+	if s, ok := v.(string); ok {
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			return t
 		}
 	}
-
-	// Check Username filter
-	if len(filter.Username) > 0 {
-		match := false
-		for _, username := range filter.Username {
-			if event.Username == username {
-				match = true
-				break
-			}
-		}
-		if !match {
-			return false
-		}
-	}
-
-	// Check Region filter
-	if len(filter.AwsRegion) > 0 {
-		match := false
-		for _, region := range filter.AwsRegion {
-			if event.AwsRegion == region {
-				match = true
-				break
-			}
-		}
-		if !match {
-			return false
-		}
-	}
-
-	// Check time range filter
-	if filter.StartTime != nil && event.EventTime.Before(*filter.StartTime) {
-		return false
-	}
-	if filter.EndTime != nil && event.EventTime.After(*filter.EndTime) {
-		return false
-	}
-
-	return true
+	return time.Time{}
 }
