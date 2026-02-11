@@ -1,122 +1,195 @@
 package parser
 
 import (
-	"os"
+	"bytes"
+	"encoding/json"
 	"testing"
-	"time"
 
 	"cloud-trail-analyzer/pkg/models"
 )
 
-func TestParser_Parse(t *testing.T) {
-	// Create temporary test file
-	tmpfile, err := os.CreateTemp("", "test-cloudtrail-")
-	if err != nil {
-		t.Fatal(err)
+func TestNewParser(t *testing.T) {
+	tests := []struct {
+		name        string
+		errorLog    interface{}
+		shouldPanic bool
+	}{
+		{"nil error log", nil, false},
+		{"custom error log", &bytes.Buffer{}, false},
 	}
-	defer os.Remove(tmpfile.Name())
-	defer tmpfile.Close()
 
-	// Write sample CloudTrail data
-	data := `[
-  {
-    "eventTime": "2023-05-15T10:30:45Z",
-    "eventName": "ConsoleLogin",
-    "eventSource": "signin.amazonaws.com",
-    "username": "testuser@example.com",
-    "sourceIPAddress": "192.168.1.100",
-    "userAgent": "Mozilla/5.0",
-    "resources": [],
-    "eventType": "AwsConsoleSignIn",
-    "awsRegion": "us-east-1"
-  },
-  {
-    "eventTime": "2023-05-15T11:00:30Z",
-    "eventName": "AssumeRole",
-    "eventSource": "sts.amazonaws.com",
-    "username": "arn:aws:iam::123456789012:user/test-user",
-    "sourceIPAddress": "203.0.113.10",
-    "userAgent": "aws-cli/2.0.0",
-    "resources": [
-      {
-        "ARN": "arn:aws:iam::123456789012:role/TestRole"
-      }
-    ],
-    "eventType": "AwsApiCall",
-    "awsRegion": "us-west-2"
-  }
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var writer interface{ }
+			if tt.errorLog != nil {
+				writer = tt.errorLog
+			}
+			parser := NewParser(writer.(interface{ Write([]byte) (int, error) }))
+			if parser == nil {
+				t.Error("expected non-nil parser")
+			}
+		})
+	}
+}
+
+func TestParseLogFile(t *testing.T) {
+	// Create a temporary test file with valid JSON
+	validJSON := `[
+	{
+		"eventVersion": "1.05",
+		"userIdentity": {
+			"type": "IAMUser",
+			"principalId": "AIDACKCEVSQ6C2EXAMPLE",
+			"arn": "arn:aws:iam::123456789012:user/ExampleUser",
+			"accountId": "123456789012",
+			"accessKeyId": "AKIAIOSFODNN7EXAMPLE",
+			"userName": "ExampleUser"
+		},
+		"eventTime": "2014-03-22T01:00:00Z",
+		"eventSource": "iam.amazonaws.com",
+		"eventName": "CreateBucket",
+		"sourceIPAddress": "192.0.2.0",
+		"userAgent": "aws-cli/1.3.2 Python/2.7.5 Windows/7",
+		"requestParameters": {},
+		"responseElements": null,
+		"additionalEventData": {},
+		"requestID": "00000000-0000-0000-0000-000000000000",
+		"eventID": "00000000-0000-0000-0000-000000000000",
+		"eventType": "AwsApiCall",
+		"recipientAccountId": "123456789012"
+	}
 ]`
 
-	if _, err := tmpfile.WriteString(data); err != nil {
-		t.Fatal(err)
-	}
+	tempFile := createTempFile(t, validJSON)
+	defer tempFile.Close()
 
-	// Test successful parsing
-	parser := NewParser(tmpfile.Name())
-	events, err := parser.Parse()
+	errorBuffer := &bytes.Buffer{}
+	parser := NewParser(errorBuffer)
+
+	events, err := parser.ParseLogFile(tempFile.Name())
 	if err != nil {
-		t.Fatalf("Failed to parse events: %v", err)
+		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if len(events) != 2 {
-		t.Errorf("Expected 2 events, got %d", len(events))
+	if len(events) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(events))
 	}
 
-	// Check first event
-	firstEvent := events[0]
-	expectedTime, _ := time.Parse(time.RFC3339, "2023-05-15T10:30:45Z")
-	if firstEvent.EventTime != expectedTime {
-		t.Errorf("Expected event time %v, got %v", expectedTime, firstEvent.EventTime)
-	}
-	if firstEvent.EventName != "ConsoleLogin" {
-		t.Errorf("Expected event name 'ConsoleLogin', got %s", firstEvent.EventName)
-	}
-	if firstEvent.Username != "testuser@example.com" {
-		t.Errorf("Expected username 'testuser@example.com', got %s", firstEvent.Username)
+	// Verify the parsed event matches expectations
+	expectedEvent := models.CloudTrailEvent{
+		EventVersion: "1.05",
+		UserIdentity: models.UserIdentity{
+			Type:        "IAMUser",
+			PrincipalId: "AIDACKCEVSQ6C2EXAMPLE",
+			Arn:         "arn:aws:iam::123456789012:user/ExampleUser",
+			AccountId:   "123456789012",
+			AccessKeyId: "AKIAIOSFODNN7EXAMPLE",
+			UserName:    "ExampleUser",
+		},
+		EventTime:       mustParseTime("2014-03-22T01:00:00Z"),
+		EventSource:     "iam.amazonaws.com",
+		EventName:       "CreateBucket",
+		SourceIPAddress: "192.0.2.0",
+		UserAgent:       "aws-cli/1.3.2 Python/2.7.5 Windows/7",
 	}
 
-	// Check second event has resources
-	secondEvent := events[1]
-	if len(secondEvent.Resources) != 1 {
-		t.Errorf("Expected 1 resource, got %d", len(secondEvent.Resources))
+	actual := events[0]
+	if actual.EventVersion != expectedEvent.EventVersion {
+		t.Errorf("expected EventVersion %s, got %s", expectedEvent.EventVersion, actual.EventVersion)
 	}
-	if secondEvent.Resources[0] != "arn:aws:iam::123456789012:role/TestRole" {
-		t.Errorf("Expected resource ARN 'arn:aws:iam::123456789012:role/TestRole', got %s", secondEvent.Resources[0])
+
+	if actual.EventName != expectedEvent.EventName {
+		t.Errorf("expected EventName %s, got %s", expectedEvent.EventName, actual.EventName)
+	}
+
+	if actual.EventSource != expectedEvent.EventSource {
+		t.Errorf("expected EventSource %s, got %s", expectedEvent.EventSource, actual.EventSource)
+	}
+
+	if actual.SourceIPAddress != expectedEvent.SourceIPAddress {
+		t.Errorf("expected SourceIPAddress %s, got %s", expectedEvent.SourceIPAddress, actual.SourceIPAddress)
+	}
+
+	if actual.UserAgent != expectedEvent.UserAgent {
+		t.Errorf("expected UserAgent %s, got %s", expectedEvent.UserAgent, actual.UserAgent)
+	}
+
+	// Verify no errors were logged
+	if errorBuffer.Len() > 0 {
+		t.Errorf("unexpected error log output: %s", errorBuffer.String())
 	}
 }
 
-func TestParser_ParseInvalidFile(t *testing.T) {
-	parser := NewParser("non-existent-file.json")
-	events, err := parser.Parse()
+func TestParseLogFileInvalidJSON(t *testing.T) {
+	invalidJSON := `[{
+	"eventVersion": "1.05",
+	"userIdentity": {
+		"type": "IAMUser",
+	}`
+
+	tempFile := createTempFile(t, invalidJSON)
+	defer tempFile.Close()
+
+	errorBuffer := &bytes.Buffer{}
+	parser := NewParser(errorBuffer)
+
+	events, err := parser.ParseLogFile(tempFile.Name())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Expect 0 valid events due to malformed JSON
+	if len(events) != 0 {
+		t.Fatalf("expected 0 events, got %d", len(events))
+	}
+
+	// Verify that an error was logged
+	if errorBuffer.Len() == 0 {
+		t.Error("expected error log output")
+	}
+}
+
+func TestParseLogFileNonArray(t *testing.T) {
+	nonArrayJSON := `{"eventVersion": "1.05"}`
+
+	tempFile := createTempFile(t, nonArrayJSON)
+	defer tempFile.Close()
+
+	errorBuffer := &bytes.Buffer{}
+	parser := NewParser(errorBuffer)
+
+	events, err := parser.ParseLogFile(tempFile.Name())
 	if err == nil {
-		t.Error("Expected error when parsing non-existent file")
+		t.Fatal("expected error for non-array JSON")
 	}
-	if events != nil {
-		t.Error("Expected nil events when file doesn't exist")
+
+	// Verify that we get an error for non-array JSON
+	if len(events) != 0 {
+		t.Fatalf("expected 0 events, got %d", len(events))
 	}
 }
 
-func TestParser_ParseMalformedJSON(t *testing.T) {
-	// Create temporary test file
-	tmpfile, err := os.CreateTemp("", "test-malformed-")
+func createTempFile(t *testing.T, content string) *os.File {
+	tempFile, err := os.CreateTemp("", "test_parser_*.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.Remove(tmpfile.Name())
-	defer tmpfile.Close()
-
-	// Write malformed CloudTrail data
-	malformedData := `[{"invalid": json]` // Invalid JSON
-	if _, err := tmpfile.WriteString(malformedData); err != nil {
+	_, err = tempFile.Write([]byte(content))
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	parser := NewParser(tmpfile.Name())
-	events, err := parser.Parse()
-	if err == nil {
-		t.Error("Expected error when parsing malformed JSON")
-	}
-	if events != nil {
-		t.Error("Expected nil events when JSON is malformed")
-	}
+	return tempFile
 }
+
+func mustParseTime(s string) time.Time {
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		panic(err)
+	}
+	return t
+}
+
+import (
+	"os"
+	"time"
+)
