@@ -11,179 +11,114 @@ import (
 	"cloud-trail-analyzer/pkg/models"
 )
 
-// Parser handles parsing of CloudTrail log files
+// Parser handles parsing CloudTrail log files
 type Parser struct {
-	errorLog io.Writer
+	logFile string
 }
 
-// NewParser creates a new instance of Parser
-func NewParser(errorLog io.Writer) *Parser {
-	if errorLog == nil {
-		errorLog = os.Stderr
-	}
-	return &Parser{errorLog: errorLog}
+// NewParser creates a new parser instance
+func NewParser(logFile string) *Parser {
+	return &Parser{logFile: logFile}
 }
 
-// ParseLogFile reads and parses a CloudTrail log file
-func (p *Parser) ParseLogFile(filePath string) ([]models.CloudTrailEvent, error) {
-	file, err := os.Open(filePath)
+// ParseEvents reads and parses CloudTrail events from the log file
+func (p *Parser) ParseEvents() ([]models.Event, error) {
+	file, err := os.Open(p.logFile)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open file %s: %w", filePath, err)
+		return nil, fmt.Errorf("failed to open log file %s: %w", p.logFile, err)
 	}
 	defer file.Close()
 
 	decoder := json.NewDecoder(file)
-	var events []models.CloudTrailEvent
+	var events []models.Event
 
-	// Check if the file contains an array of events
-	token, err := decoder.Token()
-	if err != nil {
-		return nil, fmt.Errorf("failed to read first token: %w", err)
-	}
-
-	if delim, ok := token.(json.Delim); !ok || delim != '[' {
-		return nil, fmt.Errorf("expected JSON array at beginning of file")
-	}
-
-	for decoder.More() {
-		var rawEvent json.RawMessage
+	for {
+		var rawEvent map[string]interface{}
 		err := decoder.Decode(&rawEvent)
+		if err == io.EOF {
+			break
+		}
 		if err != nil {
-			p.logError(fmt.Sprintf("skipping invalid event: %v", err))
-			continue
+			return nil, fmt.Errorf("failed to decode event: %w", err)
 		}
 
-		event, err := p.parseEvent(rawEvent)
+		event, err := parseRawEvent(rawEvent)
 		if err != nil {
-			p.logError(fmt.Sprintf("skipping invalid event: %v", err))
-			continue
+			return nil, fmt.Errorf("failed to parse raw event: %w", err)
 		}
 
-		events = append(events, event)
+		events = append(events, *event)
 	}
 
 	return events, nil
 }
 
-// ParseFromCloudTrailAPI converts API responses to our internal model
-func (p *Parser) ParseFromCloudTrailAPI(apiEvents []*cloudtrail.Event) []models.CloudTrailEvent {
-	convertedEvents := make([]models.CloudTrailEvent, len(apiEvents))
-	for i, apiEvent := range apiEvents {
-		convertedEvents[i] = models.CloudTrailEvent{
-			EventId:          awsStringToString(apiEvent.EventId),
-			EventName:        awsStringToString(apiEvent.EventName),
-			EventTime:        awsTimeToTime(apiEvent.EventTime),
-			EventSource:      awsStringToString(apiEvent.EventSource),
-			EventVersion:     awsStringToString(apiEvent.EventVersion),
-			UserIdentity:     parseUserIdentity(apiEvent.UserIdentity),
-			Resources:        parseResources(apiEvent.Resources),
-			CloudTrailEvent:  awsStringToString(apiEvent.CloudTrailEvent),
-			AdditionalEventData: parseAdditionalEventData(apiEvent.AdditionalEventData),
-			SourceIPAddress:  awsStringToString(apiEvent.SourceIPAddress),
-			UserAgent:        awsStringToString(apiEvent.UserAgent),
-			ResourceName:     awsStringToString(apiEvent.ResourceName),
-			ResourceType:     awsStringToString(apiEvent.ResourceType),
+// FilterEventsByTime filters events based on time range
+func (p *Parser) FilterEventsByTime(events []models.Event, startTime, endTime time.Time) []models.Event {
+	var filtered []models.Event
+	for _, event := range events {
+		if event.EventTime.After(startTime) && event.EventTime.Before(endTime) {
+			filtered = append(filtered, event)
 		}
 	}
-	return convertedEvents
+	return filtered
 }
 
-// parseEvent converts raw JSON to CloudTrailEvent
-func (p *Parser) parseEvent(rawEvent json.RawMessage) (models.CloudTrailEvent, error) {
-	var event models.CloudTrailEvent
-	err := json.Unmarshal(rawEvent, &event)
+// FilterEventsByEventType filters events by event type
+func (p *Parser) FilterEventsByEventType(events []models.Event, eventTypes []string) []models.Event {
+	typeMap := make(map[string]bool)
+	for _, t := range eventTypes {
+		typeMap[t] = true
+	}
+
+	var filtered []models.Event
+	for _, event := range events {
+		if typeMap[event.EventName] {
+			filtered = append(filtered, event)
+		}
+	}
+	return filtered
+}
+
+// parseRawEvent converts raw CloudTrail event to models.Event
+func parseRawEvent(rawEvent map[string]interface{}) (*models.Event, error) {
+	jsonBytes, err := json.Marshal(rawEvent)
 	if err != nil {
-		return event, fmt.Errorf("failed to unmarshal event: %w", err)
+		return nil, fmt.Errorf("failed to marshal raw event: %w", err)
 	}
 
-	return event, nil
+	var cloudTrailEvent cloudtrail.Event
+	err = json.Unmarshal(jsonBytes, &cloudTrailEvent)
+	if err != nil {
+		return nil, fmt.Errorf("failed to unmarshal to CloudTrail event: %w", err)
+	}
+
+	eventTime, _ := cloudTrailEvent.EventTime.MarshalText()
+	timeParsed, err := time.Parse(time.RFC3339, string(eventTime))
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse event time: %w", err)
+	}
+
+	return &models.Event{
+		EventId:          aws.StringValue(cloudTrailEvent.EventId),
+		EventName:        aws.StringValue(cloudTrailEvent.EventName),
+		EventTime:        timeParsed,
+		EventSource:      aws.StringValue(cloudTrailEvent.EventSource),
+		Username:         aws.StringValue(cloudTrailEvent.Username),
+		SourceIPAddress:  aws.StringValue(cloudTrailEvent.SourceIpAddress),
+		Resources:        extractResourceNames(cloudTrailEvent.Resources),
+		Region:           aws.StringValue(cloudTrailEvent.Region),
+		RequestParameters: cloudTrailEvent.RequestParameters,
+	}, nil
 }
 
-// logError writes error messages to the configured error log
-func (p *Parser) logError(message string) {
-	timestamp := time.Now().Format(time.RFC3339)
-	_, _ = fmt.Fprintf(p.errorLog, "[%s] ERROR: %s\n", timestamp, message)
-}
-
-// Helper functions for conversion
-func awsStringToString(s *string) string {
-	if s == nil {
-		return ""
-	}
-	return *s
-}
-
-func awsTimeToTime(t *time.Time) time.Time {
-	if t == nil {
-		return time.Time{}
-	}
-	return *t
-}
-
-func parseUserIdentity(identity *cloudtrail.UserIdentity) models.UserIdentity {
-	if identity == nil {
-		return models.UserIdentity{}
-	}
-	return models.UserIdentity{
-		Type:           awsStringToString(identity.Type),
-		PrincipalId:    awsStringToString(identity.PrincipalId),
-		Arn:            awsStringToString(identity.Arn),
-		AccountId:      awsStringToString(identity.AccountId),
-		InvokedBy:      awsStringToString(identity.InvokedBy),
-		AccessKeyId:    awsStringToString(identity.AccessKeyId),
-		SessionContext: parseSessionContext(identity.SessionContext),
-		UserName:       awsStringToString(identity.UserName),
-	}
-}
-
-func parseSessionContext(ctx *cloudtrail.SessionContext) models.SessionContext {
-	if ctx == nil {
-		return models.SessionContext{}
-	}
-	return models.SessionContext{
-		Attributes: parseSessionAttributes(ctx.Attributes),
-		SessionIssuer: parseSessionIssuer(ctx.SessionIssuer),
-	}
-}
-
-func parseSessionAttributes(attrs *cloudtrail.Attributes) models.Attributes {
-	if attrs == nil {
-		return models.Attributes{}
-	}
-	return models.Attributes{
-		MfaAuthenticated: awsStringToString(attrs.MfaAuthenticated),
-		CreationDate:     awsStringToString(attrs.CreationDate),
-	}
-}
-
-func parseSessionIssuer(issuer *cloudtrail.SessionIssuer) models.SessionIssuer {
-	if issuer == nil {
-		return models.SessionIssuer{}
-	}
-	return models.SessionIssuer{
-		Type:        awsStringToString(issuer.Type),
-		PrincipalId: awsStringToString(issuer.PrincipalId),
-		Arn:         awsStringToString(issuer.Arn),
-		AccountId:   awsStringToString(issuer.AccountId),
-		UserName:    awsStringToString(issuer.UserName),
-	}
-}
-
-func parseResources(resources []*cloudtrail.Resource) []models.Resource {
-	converted := make([]models.Resource, len(resources))
-	for i, r := range resources {
-		converted[i] = models.Resource{
-			ResourceType: awsStringToString(r.ResourceType),
-			ResourceName: awsStringToString(r.ResourceName),
-			ResourceArn:  awsStringToString(r.ResourceArn),
+// extractResourceNames extracts names from resources
+func extractResourceNames(resources []*cloudtrail.Resource) []string {
+	var names []string
+	for _, resource := range resources {
+		if resource.ResourceName != nil {
+			names = append(names, *resource.ResourceName)
 		}
 	}
-	return converted
-}
-
-func parseAdditionalEventData(data map[string]interface{}) map[string]interface{} {
-	if data == nil {
-		return make(map[string]interface{})
-	}
-	return data
+	return names
 }
