@@ -7,118 +7,106 @@ import (
 	"os"
 	"time"
 
-	"github.com/aws/aws-sdk-go/service/cloudtrail"
 	"cloud-trail-analyzer/pkg/models"
 )
 
-// Parser handles parsing CloudTrail log files
-type Parser struct {
-	logFile string
+// CloudTrailParser handles parsing of CloudTrail log files
+type CloudTrailParser struct {
+	path string
 }
 
-// NewParser creates a new parser instance
-func NewParser(logFile string) *Parser {
-	return &Parser{logFile: logFile}
+// NewCloudTrailParser creates a new parser instance
+func NewCloudTrailParser(path string) *CloudTrailParser {
+	return &CloudTrailParser{path: path}
 }
 
-// ParseEvents reads and parses CloudTrail events from the log file
-func (p *Parser) ParseEvents() ([]models.Event, error) {
-	file, err := os.Open(p.logFile)
+// ParseFile reads and parses a CloudTrail log file
+func (p *CloudTrailParser) ParseFile() ([]models.CloudTrailEvent, error) {
+	file, err := os.Open(p.path)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open log file %s: %w", p.logFile, err)
+		return nil, fmt.Errorf("failed to open file %s: %w", p.path, err)
 	}
 	defer file.Close()
 
 	decoder := json.NewDecoder(file)
-	var events []models.Event
 
-	for {
-		var rawEvent map[string]interface{}
-		err := decoder.Decode(&rawEvent)
-		if err == io.EOF {
-			break
-		}
+	// Read opening bracket
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read token from %s: %w", p.path, err)
+	}
+
+	arrayToken, ok := token.(json.Delim)
+	if !ok || arrayToken != '[' {
+		return nil, fmt.Errorf("expected array at start of %s, got %v", p.path, token)
+	}
+
+	var events []models.CloudTrailEvent
+	for decoder.More() {
+		event, err := p.parseSingleEvent(decoder)
 		if err != nil {
-			return nil, fmt.Errorf("failed to decode event: %w", err)
+			return nil, fmt.Errorf("failed to parse event in %s: %w", p.path, err)
 		}
-
-		event, err := parseRawEvent(rawEvent)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse raw event: %w", err)
+		if event != nil {
+			events = append(events, *event)
 		}
-
-		events = append(events, *event)
 	}
 
 	return events, nil
 }
 
-// FilterEventsByTime filters events based on time range
-func (p *Parser) FilterEventsByTime(events []models.Event, startTime, endTime time.Time) []models.Event {
-	var filtered []models.Event
-	for _, event := range events {
-		if event.EventTime.After(startTime) && event.EventTime.Before(endTime) {
-			filtered = append(filtered, event)
+// parseSingleEvent parses a single CloudTrail event from the decoder
+func (p *CloudTrailParser) parseSingleEvent(decoder *json.Decoder) (*models.CloudTrailEvent, error) {
+	var rawEvent map[string]interface{}
+	err := decoder.Decode(&rawEvent)
+	if err != nil {
+		if err == io.EOF {
+			return nil, nil
 		}
+		return nil, err
 	}
-	return filtered
+
+	event := &models.CloudTrailEvent{
+		EventTime:      parseEventTime(rawEvent["eventTime"]),
+		EventName:      getStringValue(rawEvent, "eventName"),
+		EventSource:    getStringValue(rawEvent, "eventSource"),
+		Username:       getStringValue(rawEvent, "userName"),
+		UserIdentity:   rawEvent["userIdentity"],
+		Resources:      rawEvent["resources"],
+		SourceIPAddress: getStringValue(rawEvent, "sourceIPAddress"),
+		UserAgent:      getStringValue(rawEvent, "userAgent"),
+		EventType:      getStringValue(rawEvent, "eventType"),
+		ServiceName:    getStringValue(rawEvent, "serviceEventDetails"),
+		Region:         getStringValue(rawEvent, "awsRegion"),
+	}
+
+	// Validate required fields
+	if event.EventName == "" {
+		return nil, fmt.Errorf("missing required field: eventName")
+	}
+	if event.EventTime.IsZero() {
+		return nil, fmt.Errorf("invalid event time")
+	}
+
+	return event, nil
 }
 
-// FilterEventsByEventType filters events by event type
-func (p *Parser) FilterEventsByEventType(events []models.Event, eventTypes []string) []models.Event {
-	typeMap := make(map[string]bool)
-	for _, t := range eventTypes {
-		typeMap[t] = true
-	}
-
-	var filtered []models.Event
-	for _, event := range events {
-		if typeMap[event.EventName] {
-			filtered = append(filtered, event)
+// getStringValue safely extracts string values from interface maps
+func getStringValue(m map[string]interface{}, key string) string {
+	if val, exists := m[key]; exists {
+		if str, ok := val.(string); ok {
+			return str
 		}
 	}
-	return filtered
+	return ""
 }
 
-// parseRawEvent converts raw CloudTrail event to models.Event
-func parseRawEvent(rawEvent map[string]interface{}) (*models.Event, error) {
-	jsonBytes, err := json.Marshal(rawEvent)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal raw event: %w", err)
-	}
-
-	var cloudTrailEvent cloudtrail.Event
-	err = json.Unmarshal(jsonBytes, &cloudTrailEvent)
-	if err != nil {
-		return nil, fmt.Errorf("failed to unmarshal to CloudTrail event: %w", err)
-	}
-
-	eventTime, _ := cloudTrailEvent.EventTime.MarshalText()
-	timeParsed, err := time.Parse(time.RFC3339, string(eventTime))
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse event time: %w", err)
-	}
-
-	return &models.Event{
-		EventId:          aws.StringValue(cloudTrailEvent.EventId),
-		EventName:        aws.StringValue(cloudTrailEvent.EventName),
-		EventTime:        timeParsed,
-		EventSource:      aws.StringValue(cloudTrailEvent.EventSource),
-		Username:         aws.StringValue(cloudTrailEvent.Username),
-		SourceIPAddress:  aws.StringValue(cloudTrailEvent.SourceIpAddress),
-		Resources:        extractResourceNames(cloudTrailEvent.Resources),
-		Region:           aws.StringValue(cloudTrailEvent.Region),
-		RequestParameters: cloudTrailEvent.RequestParameters,
-	}, nil
-}
-
-// extractResourceNames extracts names from resources
-func extractResourceNames(resources []*cloudtrail.Resource) []string {
-	var names []string
-	for _, resource := range resources {
-		if resource.ResourceName != nil {
-			names = append(names, *resource.ResourceName)
+// parseEventTime parses the event time string into a time.Time
+func parseEventTime(timeIface interface{}) time.Time {
+	if timeStr, ok := timeIface.(string); ok && timeStr != "" {
+		if t, err := time.Parse(time.RFC3339, timeStr); err == nil {
+			return t
 		}
 	}
-	return names
+	return time.Time{}
 }
