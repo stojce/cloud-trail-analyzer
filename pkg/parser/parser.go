@@ -4,97 +4,101 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log/slog"
+	"os"
+
+	"github.com/aws/aws-sdk-go/service/cloudtrail"
+	"cloud-trail-analyzer/pkg/models"
 )
 
-// CloudTrailEvent represents a single CloudTrail event
-type CloudTrailEvent struct {
-	EventName      string                 `json:"eventName"`
-	EventTime      string                 `json:"eventTime"`
-	SourceIPAddress string                `json:"sourceIPAddress"`
-	UserIdentity   map[string]interface{} `json:"userIdentity"`
-	Resources      []map[string]interface{} `json:"resources,omitempty"`
-}
-
-// Parser handles parsing of CloudTrail log files
-type Parser struct {
-	logger *slog.Logger
-}
-
-// NewParser creates a new instance of Parser
-func NewParser(logger *slog.Logger) *Parser {
-	if logger == nil {
-		logger = slog.Default()
+// ParseCloudTrailLog parses a CloudTrail log file and returns events
+func ParseCloudTrailLog(filePath string) ([]models.Event, error) {
+	file, err := os.Open(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open file %s: %w", filePath, err)
 	}
-	return &Parser{logger: logger}
-}
+	defer file.Close()
 
-// ParseLog parses a CloudTrail log from an io.Reader
-func (p *Parser) ParseLog(reader io.Reader) ([]CloudTrailEvent, error) {
-	var events []CloudTrailEvent
-	p.logger.Info("Starting to parse CloudTrail log")
+	decoder := json.NewDecoder(file)
+	var events []models.Event
 
-	decoder := json.NewDecoder(reader)
+	// Expect array at root
 	token, err := decoder.Token()
 	if err != nil {
-		return nil, fmt.Errorf("failed to read initial token: %w", err)
+		return nil, fmt.Errorf("failed to read first token: %w", err)
 	}
 
-	// Expect the first token to be '{' which starts the JSON object
-	if delim, ok := token.(json.Delim); !ok || delim != '{' {
-		return nil, fmt.Errorf("expected opening brace, got: %v", token)
+	if delim, ok := token.(json.Delim); !ok || delim != '[' {
+		return nil, fmt.Errorf("expected array at root level")
 	}
 
 	for decoder.More() {
-		token, err := decoder.Token()
+		var rawEvent json.RawMessage
+		if err := decoder.Decode(&rawEvent); err != nil {
+			return nil, fmt.Errorf("failed to decode event: %w", err)
+		}
+
+		event, err := parseRawEvent(rawEvent)
 		if err != nil {
-			p.logger.Error("Error reading token", "error", err)
-			continue
+			continue // Skip invalid events
 		}
 
-		if key, ok := token.(string); ok {
-			if key == "Records" {
-				// We found the Records array
-				token, err := decoder.Token()
-				if err != nil {
-					return nil, fmt.Errorf("failed to read records array start: %w", err)
-				}
-				if delim, ok := token.(json.Delim); !ok || delim != '[' {
-					return nil, fmt.Errorf("expected array start for Records, got: %v", token)
-				}
-
-				// Now process each record in the array
-				for decoder.More() {
-					var event CloudTrailEvent
-					err := decoder.Decode(&event)
-					if err != nil {
-						p.logger.Error("Failed to decode event", "error", err)
-						continue
-					}
-					events = append(events, event)
-				}
-			} else {
-				// Skip other fields by consuming the next token
-				if err := decoder.Skip(); err != nil {
-					return nil, fmt.Errorf("failed to skip field %s: %w", key, err)
-				}
-			}
-		}
+		events = append(events, *event)
 	}
 
-	p.logger.Info("Successfully parsed CloudTrail log", "events_count", len(events))
 	return events, nil
 }
 
-// ParseBytes is a convenience method that wraps ParseLog with a byte slice
-func (p *Parser) ParseBytes(data []byte) ([]CloudTrailEvent, error) {
-	return p.ParseLog(createByteReader(data))
+// ParseCloudTrailStream reads CloudTrail events from an io.Reader
+func ParseCloudTrailStream(reader io.Reader) ([]models.Event, error) {
+	decoder := json.NewDecoder(reader)
+	var events []models.Event
+
+	// Expect array at root
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read first token: %w", err)
+	}
+
+	if delim, ok := token.(json.Delim); !ok || delim != '[' {
+		return nil, fmt.Errorf("expected array at root level")
+	}
+
+	for decoder.More() {
+		var rawEvent json.RawMessage
+		if err := decoder.Decode(&rawEvent); err != nil {
+			return nil, fmt.Errorf("failed to decode event: %w", err)
+		}
+
+		event, err := parseRawEvent(rawEvent)
+		if err != nil {
+			continue // Skip invalid events
+		}
+
+		events = append(events, *event)
+	}
+
+	return events, nil
 }
 
-// createByteReader creates an io.Reader from byte slice
-func createByteReader(data []byte) io.Reader {
-	return bytes.NewReader(data)
-}
+// parseRawEvent converts raw JSON to Event model with validation
+func parseRawEvent(raw json.RawMessage) (*models.Event, error) {
+	var event cloudtrail.Event
+	if err := json.Unmarshal(raw, &event); err != nil {
+		return nil, fmt.Errorf("invalid event format: %w", err)
+	}
 
-// Add bytes import if not present
-var _ = bytes.NewReader
+	// Validate required fields
+	if event.EventTime == nil {
+		return nil, fmt.Errorf("event missing required field: EventTime")
+	}
+
+	if event.EventName == nil || *event.EventName == "" {
+		return nil, fmt.Errorf("event missing required field: EventName")
+	}
+
+	if event.EventSource == nil || *event.EventSource == "" {
+		return nil, fmt.Errorf("event missing required field: EventSource")
+	}
+
+	return models.FromCloudTrailEvent(&event), nil
+}
